@@ -36,3 +36,10 @@ export interface CachedQueryStore<T> {
   promise: Promise<T | undefined> | null;
   requestId: number;
 }
+
+export interface EvictionPolicy {
+  onAccess(key: string): void;
+  onInsert(key: string): void;
+  evictionCandidates(): string[];
+  onEvict?(key: string): void;
+}

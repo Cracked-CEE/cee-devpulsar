@@ -2,12 +2,87 @@ import { atom } from "nanostores";
 import type { WritableAtom } from "nanostores";
 import type {
   CachedQueryStore,
+  EvictionPolicy,
   FetchWithCacheOptions,
   QueryKey,
   QuerySnapshot,
 } from "./cacheTypes";
 
+export type { EvictionPolicy };
+
+export const DEFAULT_MAX_CACHE_ENTRIES = 500;
+
+export function createLruEvictionPolicy(maxEntries: number): EvictionPolicy {
+  if (!Number.isFinite(maxEntries) || maxEntries < 0) {
+    throw new RangeError("maxEntries must be a non-negative finite number");
+  }
+  const limit = Math.floor(maxEntries);
+  const order = new Set<string>();
+
+  return {
+    onAccess(key: string): void {
+      if (!order.has(key)) return;
+      order.delete(key);
+      order.add(key);
+    },
+    onInsert(key: string): void {
+      order.delete(key);
+      order.add(key);
+    },
+    onEvict(key: string): void {
+      order.delete(key);
+    },
+    evictionCandidates(): string[] {
+      const excess = order.size - limit;
+      if (excess <= 0) return [];
+      const candidates: string[] = [];
+      for (const key of order) {
+        candidates.push(key);
+        if (candidates.length >= excess) break;
+      }
+      return candidates;
+    },
+  };
+}
+
 const registry = new Map<string, CachedQueryStore<unknown>>();
+let evictionPolicy: EvictionPolicy = createLruEvictionPolicy(
+  DEFAULT_MAX_CACHE_ENTRIES,
+);
+
+function evictOverflow(): void {
+  const candidates = evictionPolicy.evictionCandidates();
+  for (const key of candidates) {
+    const entry = registry.get(key);
+    if (!entry) {
+      evictionPolicy.onEvict?.(key);
+      continue;
+    }
+    // Never evict an entry with an in-flight promise (would strand subscribers).
+    if (entry.promise !== null) {
+      continue;
+    }
+    registry.delete(key);
+    evictionPolicy.onEvict?.(key);
+    // Notify any active atom subscribers that this entry is no longer fresh.
+    updateStore(entry, {
+      isStale: true,
+      expiresAt: 0,
+    });
+  }
+}
+
+export function setCacheEvictionPolicy(policy: EvictionPolicy): void {
+  evictionPolicy = policy;
+  for (const key of registry.keys()) {
+    evictionPolicy.onInsert(key);
+  }
+  evictOverflow();
+}
+
+export function getCacheSize(): number {
+  return registry.size;
+}
 
 export function serializeQueryKey(queryKey: QueryKey): string {
   return JSON.stringify(
@@ -40,7 +115,10 @@ function createSnapshot<T>(key: string): QuerySnapshot<T> {
 function getStore<T>(queryKey: QueryKey): CachedQueryStore<T> {
   const key = serializeQueryKey(queryKey);
   const existing = registry.get(key);
-  if (existing) return existing as CachedQueryStore<T>;
+  if (existing) {
+    evictionPolicy.onAccess(key);
+    return existing as CachedQueryStore<T>;
+  }
 
   const store = atom<QuerySnapshot<T>>(createSnapshot<T>(key)) as WritableAtom<
     QuerySnapshot<T>
@@ -57,6 +135,8 @@ function getStore<T>(queryKey: QueryKey): CachedQueryStore<T> {
   });
 
   registry.set(key, entry as CachedQueryStore<unknown>);
+  evictionPolicy.onInsert(key);
+  evictOverflow();
   return entry;
 }
 
@@ -157,6 +237,7 @@ export async function fetchWithCache<T>(
     } finally {
       if (entry.requestId === requestId) {
         entry.promise = null;
+        evictOverflow();
       }
     }
   })();
